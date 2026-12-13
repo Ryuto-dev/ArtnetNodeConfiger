@@ -36,8 +36,10 @@ pub enum Opcode {
     BroadcastSearch = 0x01,
     ReadBasicSettings = 0x03,
     ReadNodeASettings = 0x04,
+    ReadNodeBSettings = 0x05,
     WriteBasicSettings = 0x07,
     WriteNodeASettings = 0x08,
+    WriteNodeBSettings = 0x09,
     ReadBasicInfo = 0x16,
     CommitReboot = 0x7E,
     FactoryReset = 0x7F,
@@ -127,6 +129,26 @@ impl DeviceType {
             Self::Wf10 => "WF-10".to_string(),
             Self::Unknown(raw) => format!("Unknown(0x{raw:08X})"),
         }
+    }
+
+    /// Number of DMX ports belonging to NodeA for this device model.
+    pub const fn node_a_port_count(self) -> usize {
+        match self {
+            Self::ArtNetDmx1 | Self::ArtNetDmxEm | Self::ArtNetRdmEm => 1,
+            Self::ArtNetDmx2 => 2,
+            Self::ArtNetDmx4 | Self::ArtNetDmx8 => 4,
+            Self::ArtNetWifiModule | Self::Wf10 | Self::Unknown(_) => 4,
+        }
+    }
+
+    /// Whether this model exposes a secondary NodeB interface (DMX ports 5..=8).
+    pub const fn has_node_b(self) -> bool {
+        matches!(self, Self::ArtNetDmx8)
+    }
+
+    /// Whether this model supports the RDM Enable toggle stored at BasicSettings[0x22].
+    pub const fn has_rdm(self) -> bool {
+        matches!(self, Self::ArtNetRdmEm)
     }
 }
 
@@ -389,6 +411,36 @@ impl BasicSettings {
         buf[0x56..0x58].copy_from_slice(&self.trailing_padding);
         buf
     }
+
+    /// Extracts `(ip, subnet_mask, gateway)` from `node_b_active_net`.
+    pub fn node_b_active_network(&self) -> (Ipv4Addr, Ipv4Addr, Ipv4Addr) {
+        (
+            read_ipv4(&self.node_b_active_net[0..4]),
+            read_ipv4(&self.node_b_active_net[4..8]),
+            read_ipv4(&self.node_b_active_net[8..12]),
+        )
+    }
+
+    /// Extracts `(ip, subnet_mask, gateway)` from `node_b_custom_net`.
+    pub fn node_b_custom_network(&self) -> (Ipv4Addr, Ipv4Addr, Ipv4Addr) {
+        (
+            read_ipv4(&self.node_b_custom_net[0..4]),
+            read_ipv4(&self.node_b_custom_net[4..8]),
+            read_ipv4(&self.node_b_custom_net[8..12]),
+        )
+    }
+
+    /// Updates `node_b_custom_net` with `(ip, subnet_mask, gateway)`.
+    pub fn set_node_b_custom_network(
+        &mut self,
+        ip: Ipv4Addr,
+        subnet_mask: Ipv4Addr,
+        gateway: Ipv4Addr,
+    ) {
+        self.node_b_custom_net[0..4].copy_from_slice(&ip.octets());
+        self.node_b_custom_net[4..8].copy_from_slice(&subnet_mask.octets());
+        self.node_b_custom_net[8..12].copy_from_slice(&gateway.octets());
+    }
 }
 
 /// Direction of a DMX port.
@@ -632,7 +684,19 @@ pub fn encode_write_basic_settings(
 
 /// Decodes a 60-byte Read NodeA Settings response (`0x84`).
 pub fn decode_node_a_settings_response(pkt: &[u8]) -> Result<NodeASettings, ProtocolError> {
-    check_header(pkt, Opcode::ReadNodeASettings.response_opcode(), 60, false)?;
+    decode_port_settings_response(pkt, Opcode::ReadNodeASettings)
+}
+
+/// Decodes a 60-byte Read NodeB Settings response (`0x85`).
+pub fn decode_node_b_settings_response(pkt: &[u8]) -> Result<NodeASettings, ProtocolError> {
+    decode_port_settings_response(pkt, Opcode::ReadNodeBSettings)
+}
+
+fn decode_port_settings_response(
+    pkt: &[u8],
+    expected_req: Opcode,
+) -> Result<NodeASettings, ProtocolError> {
+    check_header(pkt, expected_req.response_opcode(), 60, false)?;
     NodeASettings::from_payload(&pkt[8..60])
 }
 
@@ -641,8 +705,24 @@ pub fn encode_write_node_a_settings(
     identity: &DeviceIdentity,
     settings: &NodeASettings,
 ) -> Result<[u8; 72], ProtocolError> {
+    encode_write_port_settings(Opcode::WriteNodeASettings, identity, settings)
+}
+
+/// Encodes a 72-byte Write NodeB Settings request (`0x09`).
+pub fn encode_write_node_b_settings(
+    identity: &DeviceIdentity,
+    settings: &NodeASettings,
+) -> Result<[u8; 72], ProtocolError> {
+    encode_write_port_settings(Opcode::WriteNodeBSettings, identity, settings)
+}
+
+fn encode_write_port_settings(
+    opcode: Opcode,
+    identity: &DeviceIdentity,
+    settings: &NodeASettings,
+) -> Result<[u8; 72], ProtocolError> {
     let mut pkt = [0u8; 72];
-    pkt[0] = Opcode::WriteNodeASettings as u8;
+    pkt[0] = opcode as u8;
     pkt[1] = 0x00;
     pkt[2..4].copy_from_slice(&(72u16).to_be_bytes());
     pkt[8..20].copy_from_slice(&identity.to_bytes());
@@ -767,10 +847,7 @@ mod tests {
         assert_eq!(u16::from_be_bytes([write_pkt[2], write_pkt[3]]), 108);
 
         let payload = &write_pkt[20..108];
-        assert_eq!(
-            &payload[0x54..0x56],
-            &crc16_modbus_be(&payload[0x00..0x54])
-        );
+        assert_eq!(&payload[0x54..0x56], &crc16_modbus_be(&payload[0x00..0x54]));
         let decoded = BasicSettings::from_payload(payload).unwrap();
         assert_eq!(decoded, settings);
     }
@@ -827,10 +904,7 @@ mod tests {
         assert_eq!(pkt.len(), 72);
         assert_eq!(pkt[0], 0x08);
         let payload = &pkt[20..72];
-        assert_eq!(
-            &payload[0x30..0x32],
-            &crc16_modbus_be(&payload[0x00..0x30])
-        );
+        assert_eq!(&payload[0x30..0x32], &crc16_modbus_be(&payload[0x00..0x30]));
         let decoded = NodeASettings::from_payload(payload).unwrap();
         assert_eq!(decoded, settings);
         assert_eq!(decoded.ports[1].artnet_subnet_universe(), (1, 2));
@@ -849,5 +923,41 @@ mod tests {
             decode_ack_response(&[0xFE, 0x01, 0, 8, 0, 0, 0, 0], Opcode::CommitReboot),
             Err(ProtocolError::DeviceErrorStatus(1))
         ));
+    }
+
+    #[test]
+    fn node_b_and_device_capabilities_work() {
+        assert_eq!(DeviceType::ArtNetDmx1.node_a_port_count(), 1);
+        assert_eq!(DeviceType::ArtNetDmx2.node_a_port_count(), 2);
+        assert_eq!(DeviceType::ArtNetDmx4.node_a_port_count(), 4);
+        assert!(DeviceType::ArtNetDmx8.has_node_b());
+        assert!(!DeviceType::ArtNetDmx4.has_node_b());
+        assert!(DeviceType::ArtNetRdmEm.has_rdm());
+        assert!(!DeviceType::ArtNetDmx4.has_rdm());
+
+        let settings = NodeASettings {
+            ports: std::array::from_fn(|i| DmxPortConfig {
+                mode: PortMode::Output,
+                reserved_1: 0,
+                universe: (i + 4) as u8,
+                frame_rate: 35,
+                merge: MergeMode::Off,
+                reserved_5_6: [0, 0],
+                unicast_enabled: false,
+                unicast_ip: Ipv4Addr::new(2, 255, 255, 255),
+            }),
+            trailing: [0, 0],
+        };
+        let mut id = sample_identity();
+        id.device_type = DeviceType::ArtNetDmx8;
+        let write_pkt = encode_write_node_b_settings(&id, &settings).unwrap();
+        assert_eq!(write_pkt[0], 0x09);
+
+        let mut read_resp = [0u8; 60];
+        read_resp[0] = 0x85;
+        read_resp[2..4].copy_from_slice(&60u16.to_be_bytes());
+        read_resp[8..60].copy_from_slice(&write_pkt[20..72]);
+        let decoded = decode_node_b_settings_response(&read_resp).unwrap();
+        assert_eq!(decoded, settings);
     }
 }

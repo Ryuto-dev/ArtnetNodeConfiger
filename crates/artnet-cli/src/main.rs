@@ -3,8 +3,9 @@ use std::process;
 use std::time::Duration;
 
 use artnet_core::{
-    list_ipv4_interfaces, ArtNetConfigClient, BasicInfo, BasicSettings, DiscoveredDevice,
-    DisplayHoldTime, DmxHoldTime, IpMode, MergeMode, NodeASettings, PortMode,
+    assess_basic_settings_change, list_ipv4_interfaces, ArtNetConfigClient, BasicInfo,
+    BasicSettings, DiscoveredDevice, DisplayHoldTime, DmxHoldTime, IpMode, IssueSeverity,
+    MergeMode, NodeASettings, PortMode,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
@@ -222,6 +223,7 @@ struct InspectReport {
     basic_info: BasicInfo,
     basic_settings: BasicSettings,
     node_a_settings: NodeASettings,
+    node_b_settings: Option<NodeASettings>,
 }
 
 fn main() {
@@ -243,7 +245,10 @@ fn run() -> Result<(), String> {
                 println!("No active IPv4 interfaces found.");
                 return Ok(());
             }
-            println!("{:<10} {:<5} {:<16} {:<16} {}", "Name", "Idx", "IPv4", "Netmask", "Broadcast");
+            println!(
+                "{:<10} {:<5} {:<16} {:<16} Broadcast",
+                "Name", "Idx", "IPv4", "Netmask"
+            );
             for i in ifaces {
                 let bcast = i
                     .broadcast
@@ -270,8 +275,8 @@ fn run() -> Result<(), String> {
                 return Ok(());
             }
             println!(
-                "{:<4} {:<18} {:<19} {:<16} {}",
-                "No.", "Device Type", "MAC", "IP Address", "Interface"
+                "{:<4} {:<18} {:<19} {:<16} Interface",
+                "No.", "Device Type", "MAC", "IP Address"
             );
             for (idx, d) in devices.iter().enumerate() {
                 println!(
@@ -296,6 +301,15 @@ fn run() -> Result<(), String> {
             let node_a = client
                 .read_node_a_settings(&target.identity, Some(target.ip), target_iface)
                 .map_err(|e| e.to_string())?;
+            let node_b = if target.identity.device_type.has_node_b() {
+                Some(
+                    client
+                        .read_node_b_settings(&target.identity, Some(target.ip), target_iface)
+                        .map_err(|e| e.to_string())?,
+                )
+            } else {
+                None
+            };
 
             if json {
                 let report = InspectReport {
@@ -303,13 +317,14 @@ fn run() -> Result<(), String> {
                     basic_info: info,
                     basic_settings: basic,
                     node_a_settings: node_a,
+                    node_b_settings: node_b,
                 };
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
                 );
             } else {
-                print_human_report(&target, &info, &basic, &node_a);
+                print_human_report(&target, &info, &basic, &node_a, node_b.as_ref());
             }
         }
         Commands::WebUrl { mac } => {
@@ -332,9 +347,10 @@ fn run() -> Result<(), String> {
             }
             let target = find_target(&client, iface, mac.as_deref(), None)?;
             let target_iface = iface.or(target.interface_name.as_deref());
-            let mut basic = client
+            let orig_basic = client
                 .read_basic_settings(&target.identity, Some(target.ip), target_iface)
                 .map_err(|e| e.to_string())?;
+            let mut basic = orig_basic.clone();
 
             if let Some(n) = name {
                 basic.device_name = n;
@@ -358,13 +374,38 @@ fn run() -> Result<(), String> {
                 basic.display_hold_time = disp.into();
             }
 
+            let ifaces = list_ipv4_interfaces().map_err(|e| e.to_string())?;
+            let safety = assess_basic_settings_change(
+                target.identity.device_type,
+                &orig_basic,
+                &basic,
+                &ifaces,
+            );
+            for issue in &safety.issues {
+                match issue.severity {
+                    IssueSeverity::Error => eprintln!("[ERROR:{}] {}", issue.code, issue.detail),
+                    IssueSeverity::Warning => eprintln!("[WARN:{}] {}", issue.code, issue.detail),
+                }
+            }
+            if !safety.valid {
+                return Err("Refusing to apply invalid IP/basic configuration.".to_string());
+            }
+            if let Some(suggested) = safety.suggested_host_ip {
+                eprintln!(
+                    "Hint: To reach the device after reboot, set your Mac NIC to {suggested}."
+                );
+            }
+
             client
                 .write_basic_settings(&target.identity, &basic, Some(target.ip), target_iface)
                 .map_err(|e| e.to_string())?;
             client
                 .commit_reboot(&target.identity, Some(target.ip), target_iface)
                 .map_err(|e| e.to_string())?;
-            println!("Updated Basic Settings and committed reboot on {}.", target.identity.mac_colon_string());
+            println!(
+                "Updated Basic Settings and committed reboot on {}.",
+                target.identity.mac_colon_string()
+            );
         }
         Commands::SetPort {
             mac,
@@ -412,7 +453,10 @@ fn run() -> Result<(), String> {
             client
                 .commit_reboot(&target.identity, Some(target.ip), target_iface)
                 .map_err(|e| e.to_string())?;
-            println!("Updated DMX Port {port} and committed reboot on {}.", target.identity.mac_colon_string());
+            println!(
+                "Updated DMX Port {port} and committed reboot on {}.",
+                target.identity.mac_colon_string()
+            );
         }
         Commands::Reset { mac, apply } => {
             if !apply {
@@ -423,7 +467,10 @@ fn run() -> Result<(), String> {
             client
                 .factory_reset(&target.identity, Some(target.ip), target_iface)
                 .map_err(|e| e.to_string())?;
-            println!("Factory reset sent to {}.", target.identity.mac_colon_string());
+            println!(
+                "Factory reset sent to {}.",
+                target.identity.mac_colon_string()
+            );
         }
     }
 
@@ -477,6 +524,7 @@ fn print_human_report(
     info: &BasicInfo,
     basic: &BasicSettings,
     node_a: &NodeASettings,
+    node_b: Option<&NodeASettings>,
 ) {
     println!("=== Discovered Device ===");
     println!("Type       : {}", dev.identity.device_type);
@@ -498,6 +546,12 @@ fn print_human_report(
     println!("Device Name    : {}", basic.device_name);
     println!("DMX Hold Time  : {}", basic.dmx_hold_time.label());
     println!("Display Hold   : {}", basic.display_hold_time.label());
+    if dev.identity.device_type.has_rdm() {
+        println!(
+            "RDM Enable     : {}",
+            if basic.reserved_22 != 0 { "On" } else { "Off" }
+        );
+    }
     println!("IP Mode        : {}", basic.ip_mode.label());
     println!(
         "Active Net     : {} / {} (GW {})",
@@ -509,7 +563,8 @@ fn print_human_report(
     );
     println!();
     println!("=== NodeA DMX Ports ===");
-    for (idx, p) in node_a.ports.iter().enumerate() {
+    let port_count = dev.identity.device_type.node_a_port_count();
+    for (idx, p) in node_a.ports.iter().take(port_count).enumerate() {
         let (sub, uni) = p.artnet_subnet_universe();
         println!(
             "DMX {} | Mode: {:<6} | Universe: {:>3} ({:X}-{:X}) | Merge: {:<6} | Rate: {:>2} Hz | Unicast: {:<3} ({})",
@@ -523,5 +578,24 @@ fn print_human_report(
             if p.unicast_enabled { "ON" } else { "OFF" },
             p.unicast_ip
         );
+    }
+    if let Some(nb) = node_b {
+        println!();
+        println!("=== NodeB DMX Ports ===");
+        for (idx, p) in nb.ports.iter().enumerate() {
+            let (sub, uni) = p.artnet_subnet_universe();
+            println!(
+                "DMX {} | Mode: {:<6} | Universe: {:>3} ({:X}-{:X}) | Merge: {:<6} | Rate: {:>2} Hz | Unicast: {:<3} ({})",
+                idx + 5,
+                p.mode.label(),
+                p.universe,
+                sub,
+                uni,
+                p.merge.label(),
+                p.frame_rate,
+                if p.unicast_enabled { "ON" } else { "OFF" },
+                p.unicast_ip
+            );
+        }
     }
 }

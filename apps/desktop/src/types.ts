@@ -97,6 +97,7 @@ export interface DeviceConfigBundle {
   basic_info: BasicInfo;
   basic_settings: BasicSettings;
   node_a_settings: NodeASettings;
+  node_b_settings: NodeASettings | null;
 }
 
 export interface ExportedConfig {
@@ -104,6 +105,32 @@ export interface ExportedConfig {
   device_type: string;
   basic_settings: BasicSettings;
   node_a_settings: NodeASettings;
+  node_b_settings?: NodeASettings | null;
+}
+
+export type IssueSeverity = "Error" | "Warning";
+
+export interface ValidationIssue {
+  severity: IssueSeverity;
+  code: string;
+  detail: string;
+}
+
+export interface IpSafetyAssessment {
+  valid: boolean;
+  ip_changed: boolean;
+  reachable_from_host: boolean;
+  suggested_host_ip: string | null;
+  issues: ValidationIssue[];
+}
+
+export interface BackupSummary {
+  path: string;
+  filename: string;
+  created_unix_secs: number;
+  device_type: string;
+  device_name: string;
+  active_ip: string;
 }
 
 export function formatDeviceType(dt: DeviceType): string {
@@ -130,6 +157,20 @@ export function formatDeviceType(dt: DeviceType): string {
   return `Unknown(0x${dt.Unknown.toString(16).toUpperCase().padStart(8, "0")})`;
 }
 
+export function nodeAPortCount(dt: DeviceType): number {
+  if (dt === "ArtNetDmx1" || dt === "ArtNetDmxEm" || dt === "ArtNetRdmEm") return 1;
+  if (dt === "ArtNetDmx2") return 2;
+  return 4;
+}
+
+export function hasNodeB(dt: DeviceType): boolean {
+  return dt === "ArtNetDmx8";
+}
+
+export function hasRdm(dt: DeviceType): boolean {
+  return dt === "ArtNetRdmEm";
+}
+
 export function formatMac(mac: number[], sep = ":"): string {
   return mac.map((b) => b.toString(16).toUpperCase().padStart(2, "0")).join(sep);
 }
@@ -142,6 +183,15 @@ export function isValidIpv4(ip: string): boolean {
     const n = Number(p);
     return n >= 0 && n <= 255;
   });
+}
+
+export function parseIpv4Bytes(ip: string): number[] | null {
+  if (!isValidIpv4(ip)) return null;
+  return ip.trim().split(".").map(Number);
+}
+
+export function bytesToIpv4(bytes: number[], offset = 0): string {
+  return `${bytes[offset] ?? 0}.${bytes[offset + 1] ?? 0}.${bytes[offset + 2] ?? 0}.${bytes[offset + 3] ?? 0}`;
 }
 
 export function formatUniverseSubNet(universe: number): string {

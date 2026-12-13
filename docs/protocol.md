@@ -123,7 +123,7 @@
 | `0x00..0x20` | 32 | ASCII | `device_name`（NUL パディング） |
 | `0x20` | 1 | `u8` | `dmx_hold_time`: `0=Forever`, `1=10m`, `2=5m`, `3=60s`, `4=30s`, `5=10s`, `6=Off` |
 | `0x21` | 1 | `u8` | `display_hold_time`: `0=AlwaysOn`, `1=10s`, `2=30s`, `3=1m`, `4=2m` |
-| `0x22` | 1 | `u8` | `reserved_22`（読込時の値をそのまま保持） |
+| `0x22` | 1 | `u8` | `rdm_enable`（`ArtNet-RDM-EM`: `0=Off`, `1=On`。他機種では読込時の値をそのまま保持） |
 | `0x23` | 1 | `u8` | `ip_mode`: `0=2.x.x.x(Auto)`, `1=10.x.x.x(Auto)`, `2=DHCP`, `3=Custom IP` |
 | `0x24..0x28` | 4 | `[u8; 4]` | `active_ip`（現在の実効 IP、書込時は元の値を保持） |
 | `0x28..0x2C` | 4 | `[u8; 4]` | `active_subnet_mask`（書込時は元の値を保持） |
@@ -131,20 +131,20 @@
 | `0x30..0x34` | 4 | `[u8; 4]` | `custom_ip`（Custom IP モード時の設定値） |
 | `0x34..0x38` | 4 | `[u8; 4]` | `custom_subnet_mask` |
 | `0x38..0x3C` | 4 | `[u8; 4]` | `custom_gateway` |
-| `0x3C..0x48` | 12 | `[u8; 12]` | `node_b_active_net`（予備 / DMX8 用、元の値を保持） |
-| `0x48..0x54` | 12 | `[u8; 12]` | `node_b_custom_net`（予備 / DMX8 用、元の値を保持） |
+| `0x3C..0x48` | 12 | `[u8; 12]` | `node_b_active_net`（`ArtNet-DMX8` の NodeB 実効 IP / Subnet / Gateway 各 4 bytes。他機種は元の値を保持） |
+| `0x48..0x54` | 12 | `[u8; 12]` | `node_b_custom_net`（`ArtNet-DMX8` の NodeB Custom IP / Subnet / Gateway 各 4 bytes。他機種は元の値を保持） |
 | `0x54..0x56` | 2 | `[u8; 2]` | `crc16_modbus_be(block[0x00..0x54])` |
 | `0x56..0x58` | 2 | `[u8; 2]` | 末尾パディング（元の値を保持） |
 
-### 4.4 ポート設定読込・書込: NodeA Settings (`0x04` → `0x84` / `0x08` → `0x88`)
+### 4.4 ポート設定読込・書込: NodeA / NodeB Settings (`0x04` → `0x84`, `0x08` → `0x88` / `0x05` → `0x85`, `0x09` → `0x89`)
 
-- **読込要求**: 24 バイトターゲット要求 (`opcode = 0x04`)
-- **読込応答**: 60 bytes (`0x3C`), `0x00 == 0x84`, `0x08..0x3C` が下記 **52 バイト (`0x34`) `NodeASettings` ブロック**
-- **書込要求**: 72 bytes (`0x48`)
-  - `0x00..0x08`: 共通ヘッダ (`opcode = 0x08`, `length = 0x0048`)
-  - `0x08..0x14`: `DeviceIdentity` (12 bytes)
-  - `0x14..0x48`: 52 バイト `NodeASettings` ブロック（CRC 更新済み）
-- **書込応答**: 8 bytes (`0x00 == 0x88`, `0x01 == 0x00` で成功)
+- **NodeA（DMX 1–4）**:
+  - 読込要求: `opcode = 0x04`（24 バイト）→ 応答: `opcode = 0x84`（60 bytes = `0x3C`）
+  - 書込要求: `opcode = 0x08`（72 bytes = `0x48`）→ 応答: `opcode = 0x88`（8 bytes, `status == 0x00`）
+- **NodeB（DMX 5–8、`ArtNet-DMX8` のみ）**:
+  - 読込要求: `opcode = 0x05`（24 バイト）→ 応答: `opcode = 0x85`（60 bytes = `0x3C`）
+  - 書込要求: `opcode = 0x09`（72 bytes = `0x48`）→ 応答: `opcode = 0x89`（8 bytes, `status == 0x00`）
+- いずれも応答 `0x08..0x3C`（書込要求 `0x14..0x48`）が下記 **52 バイト (`0x34`) ポート設定ブロック**。
 
 #### `NodeASettings` ブロック（52 bytes = `0x34`）
 4 ポート × 12 バイト (`0x00..0x30`) + CRC (`0x30..0x32`) + 末尾 2 バイト (`0x32..0x34`)。
