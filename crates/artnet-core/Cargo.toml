@@ -1,0 +1,12 @@
+[package]
+name = "artnet-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clean-room protocol core for ArtNet-DMX node discovery and configuration"
+
+[dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+socket2 = "0.5"
+thiserror = "2"

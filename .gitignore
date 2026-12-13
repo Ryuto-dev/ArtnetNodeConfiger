@@ -5,3 +5,10 @@ jp/
 
 # macOS
 .DS_Store
+
+# Rust / Node / Tauri
+target/
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
