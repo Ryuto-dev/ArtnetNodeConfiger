@@ -157,33 +157,10 @@ impl ArtNetConfigClient {
         let mut found: HashMap<[u8; 6], DiscoveredDevice> = HashMap::new();
         let mut known_identities: Vec<DeviceIdentity> = Vec::new();
         let rounds = ((self.timeout.as_millis() / 300).max(3)).min(10) as usize;
-        let dest_global = SocketAddr::V4(SocketAddrV4::new(
-            Ipv4Addr::BROADCAST,
-            CONFIG_DEST_PORT,
-        ));
 
         for round in 0..rounds {
             let pkt = encode_broadcast_search(&known_identities);
-            if interfaces.is_empty() {
-                self.log_tx("default", dest_global, &pkt);
-                let _ = socket.send_to(&pkt, dest_global);
-            } else {
-                for iface in &interfaces {
-                    let _ = set_bound_interface(&socket, iface.index);
-                    self.log_tx(&iface.name, dest_global, &pkt);
-                    let _ = socket.send_to(&pkt, dest_global);
-                    if let Some(bcast) = iface.broadcast {
-                        if bcast != Ipv4Addr::BROADCAST {
-                            let dest_sub = SocketAddr::V4(SocketAddrV4::new(bcast, CONFIG_DEST_PORT));
-                            self.log_tx(&iface.name, dest_sub, &pkt);
-                            let _ = socket.send_to(&pkt, dest_sub);
-                        }
-                    }
-                }
-                if iface_name.is_none() {
-                    let _ = set_bound_interface(&socket, 0);
-                }
-            }
+            self.send_across_interfaces(&socket, &interfaces, iface_name.is_none(), None, &pkt);
 
             let round_deadline = Instant::now() + Duration::from_millis(250);
             let mut buf = [0u8; 256];
@@ -197,7 +174,8 @@ impl ArtNetConfigClient {
                         }
                         .or_else(|| iface_name.map(ToString::to_string));
 
-                        if let Ok(dev) = decode_broadcast_search_response(&buf[..len], matched_iface) {
+                        if let Ok(dev) = decode_broadcast_search_response(&buf[..len], matched_iface)
+                        {
                             if !found.contains_key(&dev.identity.mac) {
                                 known_identities.push(dev.identity);
                                 found.insert(dev.identity.mac, dev);
@@ -224,27 +202,78 @@ impl ArtNetConfigClient {
         Ok(devices)
     }
 
+    /// Probes a single known IPv4 address directly via unicast (`0x01` -> `0x81`).
+    pub fn discover_ip(
+        &self,
+        ip: Ipv4Addr,
+        iface_name: Option<&str>,
+    ) -> Result<Option<DiscoveredDevice>, NetworkError> {
+        let interfaces = resolve_target_interfaces(iface_name)?;
+        let socket = create_udp_socket(DISCOVERY_LOCAL_PORT, true)?;
+        socket.set_read_timeout(Some(Duration::from_millis(200)))?;
+
+        let pkt = encode_broadcast_search(&[]);
+        let dest = SocketAddr::V4(SocketAddrV4::new(ip, CONFIG_DEST_PORT));
+        let deadline = Instant::now() + self.timeout;
+        let mut next_send = Instant::now();
+        let mut buf = [0u8; 256];
+
+        while Instant::now() < deadline {
+            if Instant::now() >= next_send {
+                if let Some(iface) = iface_name.and_then(|n| interfaces.iter().find(|i| i.name == n)) {
+                    let _ = set_bound_interface(&socket, iface.index);
+                    self.send_packet(&socket, &iface.name, dest, &pkt);
+                } else {
+                    self.send_packet(&socket, "unicast", dest, &pkt);
+                }
+                next_send = Instant::now() + self.retry_interval;
+            }
+
+            match socket.recv_from(&mut buf) {
+                Ok((len, src)) => {
+                    self.log_rx(src, &buf[..len]);
+                    let matched_iface = match src {
+                        SocketAddr::V4(v4) => match_interface_by_ip(&interfaces, *v4.ip()),
+                        SocketAddr::V6(_) => None,
+                    }
+                    .or_else(|| iface_name.map(ToString::to_string));
+
+                    if let Ok(dev) = decode_broadcast_search_response(&buf[..len], matched_iface) {
+                        return Ok(Some(dev));
+                    }
+                }
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut => {}
+                Err(e) => return Err(NetworkError::Io(e)),
+            }
+        }
+
+        Ok(None)
+    }
+
     /// Reads hardware/firmware metadata (`0x16` -> `0x96`).
     pub fn read_basic_info(
         &self,
         identity: &DeviceIdentity,
+        target_ip: Option<Ipv4Addr>,
         iface_name: Option<&str>,
     ) -> Result<BasicInfo, NetworkError> {
         let req = encode_target_request(Opcode::ReadBasicInfo, identity);
-        let resp = self.transceive(&req, iface_name, 80, |pkt| {
+        self.transceive(&req, target_ip, iface_name, 80, |pkt| {
             decode_basic_info_response(pkt).map_err(NetworkError::Protocol)
-        })?;
-        Ok(resp)
+        })
     }
 
     /// Reads basic network/hold settings (`0x03` -> `0x83`).
     pub fn read_basic_settings(
         &self,
         identity: &DeviceIdentity,
+        target_ip: Option<Ipv4Addr>,
         iface_name: Option<&str>,
     ) -> Result<BasicSettings, NetworkError> {
         let req = encode_target_request(Opcode::ReadBasicSettings, identity);
-        self.transceive(&req, iface_name, 96, |pkt| {
+        self.transceive(&req, target_ip, iface_name, 96, |pkt| {
             decode_basic_settings_response(pkt).map_err(NetworkError::Protocol)
         })
     }
@@ -254,10 +283,11 @@ impl ArtNetConfigClient {
         &self,
         identity: &DeviceIdentity,
         settings: &BasicSettings,
+        target_ip: Option<Ipv4Addr>,
         iface_name: Option<&str>,
     ) -> Result<(), NetworkError> {
         let req = encode_write_basic_settings(identity, settings);
-        self.transceive(&req, iface_name, 8, |pkt| {
+        self.transceive(&req, target_ip, iface_name, 8, |pkt| {
             decode_ack_response(pkt, Opcode::WriteBasicSettings).map_err(NetworkError::Protocol)
         })
     }
@@ -266,10 +296,11 @@ impl ArtNetConfigClient {
     pub fn read_node_a_settings(
         &self,
         identity: &DeviceIdentity,
+        target_ip: Option<Ipv4Addr>,
         iface_name: Option<&str>,
     ) -> Result<NodeASettings, NetworkError> {
         let req = encode_target_request(Opcode::ReadNodeASettings, identity);
-        self.transceive(&req, iface_name, 60, |pkt| {
+        self.transceive(&req, target_ip, iface_name, 60, |pkt| {
             decode_node_a_settings_response(pkt).map_err(NetworkError::Protocol)
         })
     }
@@ -279,10 +310,11 @@ impl ArtNetConfigClient {
         &self,
         identity: &DeviceIdentity,
         settings: &NodeASettings,
+        target_ip: Option<Ipv4Addr>,
         iface_name: Option<&str>,
     ) -> Result<(), NetworkError> {
         let req = encode_write_node_a_settings(identity, settings)?;
-        self.transceive(&req, iface_name, 8, |pkt| {
+        self.transceive(&req, target_ip, iface_name, 8, |pkt| {
             decode_ack_response(pkt, Opcode::WriteNodeASettings).map_err(NetworkError::Protocol)
         })
     }
@@ -291,10 +323,11 @@ impl ArtNetConfigClient {
     pub fn commit_reboot(
         &self,
         identity: &DeviceIdentity,
+        target_ip: Option<Ipv4Addr>,
         iface_name: Option<&str>,
     ) -> Result<(), NetworkError> {
         let req = encode_target_request(Opcode::CommitReboot, identity);
-        self.transceive(&req, iface_name, 8, |pkt| {
+        self.transceive(&req, target_ip, iface_name, 8, |pkt| {
             decode_ack_response(pkt, Opcode::CommitReboot).map_err(NetworkError::Protocol)
         })
     }
@@ -303,10 +336,11 @@ impl ArtNetConfigClient {
     pub fn factory_reset(
         &self,
         identity: &DeviceIdentity,
+        target_ip: Option<Ipv4Addr>,
         iface_name: Option<&str>,
     ) -> Result<(), NetworkError> {
         let req = encode_target_request(Opcode::FactoryReset, identity);
-        self.transceive(&req, iface_name, 8, |pkt| {
+        self.transceive(&req, target_ip, iface_name, 8, |pkt| {
             decode_ack_response(pkt, Opcode::FactoryReset).map_err(NetworkError::Protocol)
         })
     }
@@ -314,6 +348,7 @@ impl ArtNetConfigClient {
     fn transceive<T, F>(
         &self,
         request: &[u8],
+        target_ip: Option<Ipv4Addr>,
         iface_name: Option<&str>,
         buf_len: usize,
         mut parser: F,
@@ -325,29 +360,19 @@ impl ArtNetConfigClient {
         let socket = create_udp_socket(0, false)?;
         socket.set_read_timeout(Some(Duration::from_millis(100)))?;
 
-        let dest_global = SocketAddr::V4(SocketAddrV4::new(
-            Ipv4Addr::BROADCAST,
-            CONFIG_DEST_PORT,
-        ));
         let deadline = Instant::now() + self.timeout;
         let mut next_send = Instant::now();
         let mut buf = vec![0u8; buf_len.max(128)];
 
         while Instant::now() < deadline {
             if Instant::now() >= next_send {
-                if interfaces.is_empty() {
-                    self.log_tx("default", dest_global, request);
-                    let _ = socket.send_to(request, dest_global);
-                } else {
-                    for iface in &interfaces {
-                        let _ = set_bound_interface(&socket, iface.index);
-                        self.log_tx(&iface.name, dest_global, request);
-                        let _ = socket.send_to(request, dest_global);
-                    }
-                    if iface_name.is_none() {
-                        let _ = set_bound_interface(&socket, 0);
-                    }
-                }
+                self.send_across_interfaces(
+                    &socket,
+                    &interfaces,
+                    iface_name.is_none(),
+                    target_ip,
+                    request,
+                );
                 next_send = Instant::now() + self.retry_interval;
             }
 
@@ -366,6 +391,78 @@ impl ArtNetConfigClient {
         }
 
         Err(NetworkError::Timeout)
+    }
+
+    fn send_across_interfaces(
+        &self,
+        socket: &UdpSocket,
+        interfaces: &[NetworkInterfaceInfo],
+        clear_bound_after: bool,
+        target_ip: Option<Ipv4Addr>,
+        pkt: &[u8],
+    ) {
+        let dest_global = SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::BROADCAST,
+            CONFIG_DEST_PORT,
+        ));
+        if interfaces.is_empty() {
+            if let Some(ip) = target_ip {
+                self.send_packet(
+                    socket,
+                    "default",
+                    SocketAddr::V4(SocketAddrV4::new(ip, CONFIG_DEST_PORT)),
+                    pkt,
+                );
+            }
+            self.send_packet(socket, "default", dest_global, pkt);
+            return;
+        }
+
+        for iface in interfaces {
+            let _ = set_bound_interface(socket, iface.index);
+            if let Some(ip) = target_ip {
+                self.send_packet(
+                    socket,
+                    &iface.name,
+                    SocketAddr::V4(SocketAddrV4::new(ip, CONFIG_DEST_PORT)),
+                    pkt,
+                );
+            }
+            if let Some(bcast) = iface.broadcast {
+                if bcast != Ipv4Addr::BROADCAST {
+                    self.send_packet(
+                        socket,
+                        &iface.name,
+                        SocketAddr::V4(SocketAddrV4::new(bcast, CONFIG_DEST_PORT)),
+                        pkt,
+                    );
+                }
+            }
+            self.send_packet(socket, &iface.name, dest_global, pkt);
+        }
+
+        if clear_bound_after {
+            let _ = set_bound_interface(socket, 0);
+        }
+    }
+
+    fn send_packet(
+        &self,
+        socket: &UdpSocket,
+        iface_label: &str,
+        dest: SocketAddr,
+        bytes: &[u8],
+    ) -> bool {
+        self.log_tx(iface_label, dest, bytes);
+        match socket.send_to(bytes, dest) {
+            Ok(_) => true,
+            Err(err) => {
+                if self.debug {
+                    eprintln!("[TX ERR iface={iface_label} -> {dest}] {err}");
+                }
+                false
+            }
+        }
     }
 
     fn log_tx(&self, iface: &str, dest: SocketAddr, bytes: &[u8]) {

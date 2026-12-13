@@ -34,13 +34,21 @@ enum Commands {
     Interfaces,
 
     /// Discover ArtNet-DMX nodes on the LAN (read-only)
-    Discover,
+    Discover {
+        /// Optional target IPv4 address for direct unicast probe
+        #[arg(long)]
+        ip: Option<Ipv4Addr>,
+    },
 
     /// Inspect device info, basic settings, and 4-port NodeA settings (read-only)
     Inspect {
         /// Target device MAC address (optional if only one device is present)
         #[arg(long)]
         mac: Option<String>,
+
+        /// Optional target IPv4 address for direct unicast probe
+        #[arg(long)]
+        ip: Option<Ipv4Addr>,
 
         /// Output full report as JSON
         #[arg(long)]
@@ -247,8 +255,16 @@ fn run() -> Result<(), String> {
                 );
             }
         }
-        Commands::Discover => {
-            let devices = client.discover(iface).map_err(|e| e.to_string())?;
+        Commands::Discover { ip } => {
+            let devices = if let Some(target_ip) = ip {
+                client
+                    .discover_ip(target_ip, iface)
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .collect()
+            } else {
+                client.discover(iface).map_err(|e| e.to_string())?
+            };
             if devices.is_empty() {
                 println!("No devices discovered.");
                 return Ok(());
@@ -268,17 +284,17 @@ fn run() -> Result<(), String> {
                 );
             }
         }
-        Commands::Inspect { mac, json } => {
-            let target = find_target(&client, iface, mac.as_deref())?;
+        Commands::Inspect { mac, ip, json } => {
+            let target = find_target(&client, iface, mac.as_deref(), ip)?;
             let target_iface = iface.or(target.interface_name.as_deref());
             let info = client
-                .read_basic_info(&target.identity, target_iface)
+                .read_basic_info(&target.identity, Some(target.ip), target_iface)
                 .map_err(|e| e.to_string())?;
             let basic = client
-                .read_basic_settings(&target.identity, target_iface)
+                .read_basic_settings(&target.identity, Some(target.ip), target_iface)
                 .map_err(|e| e.to_string())?;
             let node_a = client
-                .read_node_a_settings(&target.identity, target_iface)
+                .read_node_a_settings(&target.identity, Some(target.ip), target_iface)
                 .map_err(|e| e.to_string())?;
 
             if json {
@@ -297,7 +313,7 @@ fn run() -> Result<(), String> {
             }
         }
         Commands::WebUrl { mac } => {
-            let target = find_target(&client, iface, mac.as_deref())?;
+            let target = find_target(&client, iface, mac.as_deref(), None)?;
             println!("http://{}", target.ip);
         }
         Commands::SetBasic {
@@ -314,10 +330,10 @@ fn run() -> Result<(), String> {
             if !apply {
                 return Err("Refusing to write without --apply flag.".to_string());
             }
-            let target = find_target(&client, iface, mac.as_deref())?;
+            let target = find_target(&client, iface, mac.as_deref(), None)?;
             let target_iface = iface.or(target.interface_name.as_deref());
             let mut basic = client
-                .read_basic_settings(&target.identity, target_iface)
+                .read_basic_settings(&target.identity, Some(target.ip), target_iface)
                 .map_err(|e| e.to_string())?;
 
             if let Some(n) = name {
@@ -343,10 +359,10 @@ fn run() -> Result<(), String> {
             }
 
             client
-                .write_basic_settings(&target.identity, &basic, target_iface)
+                .write_basic_settings(&target.identity, &basic, Some(target.ip), target_iface)
                 .map_err(|e| e.to_string())?;
             client
-                .commit_reboot(&target.identity, target_iface)
+                .commit_reboot(&target.identity, Some(target.ip), target_iface)
                 .map_err(|e| e.to_string())?;
             println!("Updated Basic Settings and committed reboot on {}.", target.identity.mac_colon_string());
         }
@@ -364,10 +380,10 @@ fn run() -> Result<(), String> {
             if !apply {
                 return Err("Refusing to write without --apply flag.".to_string());
             }
-            let target = find_target(&client, iface, mac.as_deref())?;
+            let target = find_target(&client, iface, mac.as_deref(), None)?;
             let target_iface = iface.or(target.interface_name.as_deref());
             let mut node_a = client
-                .read_node_a_settings(&target.identity, target_iface)
+                .read_node_a_settings(&target.identity, Some(target.ip), target_iface)
                 .map_err(|e| e.to_string())?;
 
             let p = &mut node_a.ports[(port - 1) as usize];
@@ -391,10 +407,10 @@ fn run() -> Result<(), String> {
             }
 
             client
-                .write_node_a_settings(&target.identity, &node_a, target_iface)
+                .write_node_a_settings(&target.identity, &node_a, Some(target.ip), target_iface)
                 .map_err(|e| e.to_string())?;
             client
-                .commit_reboot(&target.identity, target_iface)
+                .commit_reboot(&target.identity, Some(target.ip), target_iface)
                 .map_err(|e| e.to_string())?;
             println!("Updated DMX Port {port} and committed reboot on {}.", target.identity.mac_colon_string());
         }
@@ -402,10 +418,10 @@ fn run() -> Result<(), String> {
             if !apply {
                 return Err("Refusing to factory reset without --apply flag.".to_string());
             }
-            let target = find_target(&client, iface, mac.as_deref())?;
+            let target = find_target(&client, iface, mac.as_deref(), None)?;
             let target_iface = iface.or(target.interface_name.as_deref());
             client
-                .factory_reset(&target.identity, target_iface)
+                .factory_reset(&target.identity, Some(target.ip), target_iface)
                 .map_err(|e| e.to_string())?;
             println!("Factory reset sent to {}.", target.identity.mac_colon_string());
         }
@@ -418,8 +434,17 @@ fn find_target(
     client: &ArtNetConfigClient,
     iface: Option<&str>,
     mac_filter: Option<&str>,
+    ip_filter: Option<Ipv4Addr>,
 ) -> Result<DiscoveredDevice, String> {
-    let devices = client.discover(iface).map_err(|e| e.to_string())?;
+    let devices = if let Some(ip) = ip_filter {
+        client
+            .discover_ip(ip, iface)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .collect()
+    } else {
+        client.discover(iface).map_err(|e| e.to_string())?
+    };
     if devices.is_empty() {
         return Err("No ArtNet-DMX devices found on the network.".to_string());
     }
