@@ -24,8 +24,8 @@ npm install
 # 開発モードで起動
 npm run tauri dev
 
-# macOS .app バンドルをビルド（target/release/bundle/macos/ArtNet Node Configer.app）
-npm run tauri build -- --bundles app
+# macOS .app バンドルをビルド＆署名（target/release/bundle/macos/ArtNet Node Configer.app）
+npm run build:mac
 ```
 
 初回起動時に macOS の **「ローカルネットワーク」権限許可ダイアログ** が表示された場合は **許可** してください。

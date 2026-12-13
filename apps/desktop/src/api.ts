@@ -13,10 +13,20 @@ export async function listInterfaces(): Promise<NetworkInterfaceInfo[]> {
   return invoke("list_interfaces");
 }
 
+export interface DiscoverResponse {
+  devices: DiscoveredDevice[];
+  logs: string[];
+}
+
+export interface DiscoverIpResponse {
+  device: DiscoveredDevice | null;
+  logs: string[];
+}
+
 export async function discoverDevices(
   ifaceName: string | null,
   timeoutMs = 1500
-): Promise<DiscoveredDevice[]> {
+): Promise<DiscoverResponse> {
   return invoke("discover_devices", { ifaceName, timeoutMs });
 }
 
@@ -24,7 +34,7 @@ export async function discoverDeviceByIp(
   ip: string,
   ifaceName: string | null,
   timeoutMs = 1500
-): Promise<DiscoveredDevice | null> {
+): Promise<DiscoverIpResponse> {
   return invoke("discover_device_by_ip", { ip, ifaceName, timeoutMs });
 }
 

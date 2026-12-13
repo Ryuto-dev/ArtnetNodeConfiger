@@ -25,6 +25,18 @@ pub struct ExportedConfig {
     pub node_a_settings: NodeASettings,
 }
 
+#[derive(Debug, Serialize)]
+pub struct DiscoverResponse {
+    pub devices: Vec<DiscoveredDevice>,
+    pub logs: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DiscoverIpResponse {
+    pub device: Option<DiscoveredDevice>,
+    pub logs: Vec<String>,
+}
+
 #[tauri::command]
 async fn list_interfaces() -> Result<Vec<NetworkInterfaceInfo>, String> {
     tauri::async_runtime::spawn_blocking(list_ipv4_interfaces)
@@ -37,13 +49,14 @@ async fn list_interfaces() -> Result<Vec<NetworkInterfaceInfo>, String> {
 async fn discover_devices(
     iface_name: Option<String>,
     timeout_ms: Option<u64>,
-) -> Result<Vec<DiscoveredDevice>, String> {
+) -> Result<DiscoverResponse, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let client = ArtNetConfigClient::new(
             Duration::from_millis(timeout_ms.unwrap_or(1500)),
             false,
         );
-        client.discover(iface_name.as_deref())
+        let (devices, logs) = client.discover_with_logs(iface_name.as_deref())?;
+        Ok::<_, artnet_core::NetworkError>(DiscoverResponse { devices, logs })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -55,14 +68,15 @@ async fn discover_device_by_ip(
     ip: String,
     iface_name: Option<String>,
     timeout_ms: Option<u64>,
-) -> Result<Option<DiscoveredDevice>, String> {
+) -> Result<DiscoverIpResponse, String> {
     let addr: Ipv4Addr = ip.trim().parse().map_err(|e| format!("Invalid IPv4: {e}"))?;
     tauri::async_runtime::spawn_blocking(move || {
         let client = ArtNetConfigClient::new(
             Duration::from_millis(timeout_ms.unwrap_or(1500)),
             false,
         );
-        client.discover_ip(addr, iface_name.as_deref())
+        let (device, logs) = client.discover_ip_with_logs(addr, iface_name.as_deref())?;
+        Ok::<_, artnet_core::NetworkError>(DiscoverIpResponse { device, logs })
     })
     .await
     .map_err(|e| e.to_string())?

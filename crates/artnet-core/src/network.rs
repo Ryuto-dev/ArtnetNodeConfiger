@@ -45,6 +45,9 @@ pub enum NetworkError {
 
     #[error("timed out waiting for response from device")]
     Timeout,
+
+    #[error("local network access blocked by OS ({0}). On macOS, verify System Settings -> Privacy & Security -> Local Network and restart the app.")]
+    LocalNetworkBlocked(String),
 }
 
 /// Enumerates active, non-loopback IPv4 network interfaces on the host.
@@ -150,17 +153,43 @@ impl ArtNetConfigClient {
 
     /// Discovers devices on the LAN using Broadcast Search (`0x01` -> `0x81`).
     pub fn discover(&self, iface_name: Option<&str>) -> Result<Vec<DiscoveredDevice>, NetworkError> {
+        let (devices, _) = self.discover_with_logs(iface_name)?;
+        Ok(devices)
+    }
+
+    /// Discovers devices on the LAN and returns concise TX/RX/error diagnostic logs.
+    pub fn discover_with_logs(
+        &self,
+        iface_name: Option<&str>,
+    ) -> Result<(Vec<DiscoveredDevice>, Vec<String>), NetworkError> {
         let interfaces = resolve_target_interfaces(iface_name)?;
         let socket = create_udp_socket(DISCOVERY_LOCAL_PORT, true)?;
         socket.set_read_timeout(Some(Duration::from_millis(200)))?;
 
+        let mut logs = Vec::new();
+        if let Ok(local_addr) = socket.local_addr() {
+            logs.push(format!("[SOCK] bound {local_addr}"));
+        }
+
         let mut found: HashMap<[u8; 6], DiscoveredDevice> = HashMap::new();
         let mut known_identities: Vec<DeviceIdentity> = Vec::new();
         let rounds = ((self.timeout.as_millis() / 300).max(3)).min(10) as usize;
+        let mut total_sent_ok = 0usize;
+        let mut saw_os_blocked = false;
 
         for round in 0..rounds {
             let pkt = encode_broadcast_search(&known_identities);
-            self.send_across_interfaces(&socket, &interfaces, iface_name.is_none(), None, &pkt);
+            let round_logs = if round == 0 { Some(&mut logs) } else { None };
+            let (sent_ok, blocked) = self.send_across_interfaces(
+                &socket,
+                &interfaces,
+                iface_name.is_none(),
+                None,
+                &pkt,
+                round_logs,
+            );
+            total_sent_ok += sent_ok;
+            saw_os_blocked |= blocked;
 
             let round_deadline = Instant::now() + Duration::from_millis(250);
             let mut buf = [0u8; 256];
@@ -177,6 +206,12 @@ impl ArtNetConfigClient {
                         if let Ok(dev) = decode_broadcast_search_response(&buf[..len], matched_iface)
                         {
                             if !found.contains_key(&dev.identity.mac) {
+                                logs.push(format!(
+                                    "[RX <- {src}] {} ({}) @ {}",
+                                    dev.identity.device_type.display_name(),
+                                    dev.identity.mac_colon_string(),
+                                    dev.ip
+                                ));
                                 known_identities.push(dev.identity);
                                 found.insert(dev.identity.mac, dev);
                             }
@@ -197,9 +232,15 @@ impl ArtNetConfigClient {
             }
         }
 
+        if found.is_empty() && total_sent_ok == 0 && saw_os_blocked {
+            return Err(NetworkError::LocalNetworkBlocked(
+                "os error 65: No route to host".to_string(),
+            ));
+        }
+
         let mut devices: Vec<DiscoveredDevice> = found.into_values().collect();
         devices.sort_by_key(|d| d.ip.octets());
-        Ok(devices)
+        Ok((devices, logs))
     }
 
     /// Probes a single known IPv4 address directly via unicast (`0x01` -> `0x81`).
@@ -208,24 +249,52 @@ impl ArtNetConfigClient {
         ip: Ipv4Addr,
         iface_name: Option<&str>,
     ) -> Result<Option<DiscoveredDevice>, NetworkError> {
+        let (dev, _) = self.discover_ip_with_logs(ip, iface_name)?;
+        Ok(dev)
+    }
+
+    /// Probes a single known IPv4 address directly via unicast and returns diagnostic logs.
+    pub fn discover_ip_with_logs(
+        &self,
+        ip: Ipv4Addr,
+        iface_name: Option<&str>,
+    ) -> Result<(Option<DiscoveredDevice>, Vec<String>), NetworkError> {
         let interfaces = resolve_target_interfaces(iface_name)?;
         let socket = create_udp_socket(DISCOVERY_LOCAL_PORT, true)?;
         socket.set_read_timeout(Some(Duration::from_millis(200)))?;
+
+        let mut logs = Vec::new();
+        if let Ok(local_addr) = socket.local_addr() {
+            logs.push(format!("[SOCK] bound {local_addr}"));
+        }
 
         let pkt = encode_broadcast_search(&[]);
         let dest = SocketAddr::V4(SocketAddrV4::new(ip, CONFIG_DEST_PORT));
         let deadline = Instant::now() + self.timeout;
         let mut next_send = Instant::now();
         let mut buf = [0u8; 256];
+        let mut total_sent_ok = 0usize;
+        let mut saw_os_blocked = false;
+        let mut first_send = true;
 
         while Instant::now() < deadline {
             if Instant::now() >= next_send {
+                let mut capture = if first_send { Some(&mut logs) } else { None };
                 if let Some(iface) = iface_name.and_then(|n| interfaces.iter().find(|i| i.name == n)) {
                     let _ = set_bound_interface(&socket, iface.index);
-                    self.send_packet(&socket, &iface.name, dest, &pkt);
+                    let (ok, blocked) = self.send_packet(&socket, &iface.name, dest, &pkt, capture.as_deref_mut());
+                    if ok {
+                        total_sent_ok += 1;
+                    }
+                    saw_os_blocked |= blocked;
                 } else {
-                    self.send_packet(&socket, "unicast", dest, &pkt);
+                    let (ok, blocked) = self.send_packet(&socket, "unicast", dest, &pkt, capture.as_deref_mut());
+                    if ok {
+                        total_sent_ok += 1;
+                    }
+                    saw_os_blocked |= blocked;
                 }
+                first_send = false;
                 next_send = Instant::now() + self.retry_interval;
             }
 
@@ -239,7 +308,13 @@ impl ArtNetConfigClient {
                     .or_else(|| iface_name.map(ToString::to_string));
 
                     if let Ok(dev) = decode_broadcast_search_response(&buf[..len], matched_iface) {
-                        return Ok(Some(dev));
+                        logs.push(format!(
+                            "[RX <- {src}] {} ({}) @ {}",
+                            dev.identity.device_type.display_name(),
+                            dev.identity.mac_colon_string(),
+                            dev.ip
+                        ));
+                        return Ok((Some(dev), logs));
                     }
                 }
                 Err(e)
@@ -249,7 +324,13 @@ impl ArtNetConfigClient {
             }
         }
 
-        Ok(None)
+        if total_sent_ok == 0 && saw_os_blocked {
+            return Err(NetworkError::LocalNetworkBlocked(
+                "os error 65: No route to host".to_string(),
+            ));
+        }
+
+        Ok((None, logs))
     }
 
     /// Reads hardware/firmware metadata (`0x16` -> `0x96`).
@@ -372,6 +453,7 @@ impl ArtNetConfigClient {
                     iface_name.is_none(),
                     target_ip,
                     request,
+                    None,
                 );
                 next_send = Instant::now() + self.retry_interval;
             }
@@ -400,50 +482,81 @@ impl ArtNetConfigClient {
         clear_bound_after: bool,
         target_ip: Option<Ipv4Addr>,
         pkt: &[u8],
-    ) {
+        mut logs: Option<&mut Vec<String>>,
+    ) -> (usize, bool) {
         let dest_global = SocketAddr::V4(SocketAddrV4::new(
             Ipv4Addr::BROADCAST,
             CONFIG_DEST_PORT,
         ));
+        let mut sent_ok = 0usize;
+        let mut saw_blocked = false;
+
         if interfaces.is_empty() {
             if let Some(ip) = target_ip {
-                self.send_packet(
+                let (ok, blocked) = self.send_packet(
                     socket,
                     "default",
                     SocketAddr::V4(SocketAddrV4::new(ip, CONFIG_DEST_PORT)),
                     pkt,
+                    logs.as_deref_mut(),
                 );
+                if ok {
+                    sent_ok += 1;
+                }
+                saw_blocked |= blocked;
             }
-            self.send_packet(socket, "default", dest_global, pkt);
-            return;
+            let (ok, blocked) =
+                self.send_packet(socket, "default", dest_global, pkt, logs.as_deref_mut());
+            if ok {
+                sent_ok += 1;
+            }
+            saw_blocked |= blocked;
+            return (sent_ok, saw_blocked);
         }
 
         for iface in interfaces {
             let _ = set_bound_interface(socket, iface.index);
             if let Some(ip) = target_ip {
-                self.send_packet(
+                let (ok, blocked) = self.send_packet(
                     socket,
                     &iface.name,
                     SocketAddr::V4(SocketAddrV4::new(ip, CONFIG_DEST_PORT)),
                     pkt,
+                    logs.as_deref_mut(),
                 );
+                if ok {
+                    sent_ok += 1;
+                }
+                saw_blocked |= blocked;
             }
             if let Some(bcast) = iface.broadcast {
                 if bcast != Ipv4Addr::BROADCAST {
-                    self.send_packet(
+                    let (ok, blocked) = self.send_packet(
                         socket,
                         &iface.name,
                         SocketAddr::V4(SocketAddrV4::new(bcast, CONFIG_DEST_PORT)),
                         pkt,
+                        logs.as_deref_mut(),
                     );
+                    if ok {
+                        sent_ok += 1;
+                    }
+                    saw_blocked |= blocked;
                 }
             }
-            self.send_packet(socket, &iface.name, dest_global, pkt);
+            let (ok, blocked) =
+                self.send_packet(socket, &iface.name, dest_global, pkt, logs.as_deref_mut());
+            if ok {
+                sent_ok += 1;
+            }
+            saw_blocked |= blocked;
         }
 
         if clear_bound_after {
             let _ = set_bound_interface(socket, 0);
         }
+
+        (sent_ok, saw_blocked)
     }
 
     fn send_packet(
@@ -452,15 +565,26 @@ impl ArtNetConfigClient {
         iface_label: &str,
         dest: SocketAddr,
         bytes: &[u8],
-    ) -> bool {
+        logs: Option<&mut Vec<String>>,
+    ) -> (bool, bool) {
         self.log_tx(iface_label, dest, bytes);
         match socket.send_to(bytes, dest) {
-            Ok(_) => true,
+            Ok(_) => {
+                if let Some(log_buf) = logs {
+                    log_buf.push(format!("[TX iface={iface_label} -> {dest}] ({} bytes)", bytes.len()));
+                }
+                (true, false)
+            }
             Err(err) => {
                 if self.debug {
                     eprintln!("[TX ERR iface={iface_label} -> {dest}] {err}");
                 }
-                false
+                if let Some(log_buf) = logs {
+                    log_buf.push(format!("[TX ERR iface={iface_label} -> {dest}] {err}"));
+                }
+                let blocked = err.raw_os_error() == Some(65)
+                    || err.kind() == io::ErrorKind::PermissionDenied;
+                (false, blocked)
             }
         }
     }

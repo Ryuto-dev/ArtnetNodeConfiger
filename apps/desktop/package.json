@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "build:mac": "tauri build --bundles app && codesign --force --deep --sign - \"../../target/release/bundle/macos/ArtNet Node Configer.app\""
   },
   "dependencies": {
     "@tauri-apps/api": "^2.2.0",

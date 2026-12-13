@@ -171,12 +171,27 @@ export default function App() {
     [pushLog, selectedIface]
   );
 
+  const appendDiagLogs = useCallback(
+    (entries: string[]) => {
+      for (const line of entries) {
+        const level: LogEntry["level"] = line.startsWith("[TX ERR")
+          ? "error"
+          : line.startsWith("[RX")
+          ? "success"
+          : "info";
+        pushLog(level, line);
+      }
+    },
+    [pushLog]
+  );
+
   const handleSearch = async () => {
     setSearching(true);
     setBanner(null);
     try {
       const iface = selectedIface || null;
-      const found = await discoverDevices(iface, 1500);
+      const { devices: found, logs: diagLogs } = await discoverDevices(iface, 1500);
+      appendDiagLogs(diagLogs);
       setDevices(found);
       pushLog(
         found.length > 0 ? "success" : "info",
@@ -216,7 +231,8 @@ export default function App() {
     setBanner(null);
     try {
       const iface = selectedIface || null;
-      const dev = await discoverDeviceByIp(trimmed, iface, 1500);
+      const { device: dev, logs: diagLogs } = await discoverDeviceByIp(trimmed, iface, 1500);
+      appendDiagLogs(diagLogs);
       if (!dev) {
         const msg = `No device responded at ${trimmed}.`;
         setBanner({ level: "info", text: msg });
