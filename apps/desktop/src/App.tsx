@@ -66,16 +66,20 @@ function formatUnixTime(secs: number): string {
 }
 
 export default function App() {
+  const demoScenario = import.meta.env.DEV
+    ? new URLSearchParams(window.location.search).get("demo")
+    : null;
   const [locale, setLocale] = useState<Locale>(loadInitialLocale);
   const t = translations[locale];
 
   useEffect(() => {
+    if (demoScenario) return;
     try {
       localStorage.setItem(LOCALE_STORAGE_KEY, locale);
     } catch {
       // Ignore storage errors
     }
-  }, [locale]);
+  }, [locale, demoScenario]);
 
   const [interfaces, setInterfaces] = useState<NetworkInterfaceInfo[]>([]);
   const [selectedIface, setSelectedIface] = useState<string>("");
@@ -193,8 +197,31 @@ export default function App() {
   }, [pushLog]);
 
   useEffect(() => {
+    if (import.meta.env.DEV && demoScenario) {
+      import("./demoState").then(({ buildDemoState }) => {
+        const s = buildDemoState(demoScenario);
+        setLocale(s.locale);
+        setInterfaces(s.interfaces);
+        setSelectedIface(s.selectedIface);
+        setDevices(s.devices);
+        setDeviceStatus(s.deviceStatus);
+        setSelectedMac(s.selectedMac);
+        setActiveTab(s.activeTab);
+        setBasicInfo(s.basicInfo);
+        setOrigBasic(s.origBasic);
+        setDraftBasic(s.draftBasic);
+        setOrigNodeA(s.origNodeA);
+        setDraftNodeA(s.draftNodeA);
+        setOrigNodeB(null);
+        setDraftNodeB(null);
+        setLogs(s.logs);
+        setLogsOpen(s.logsOpen);
+        setIpSafetyModal(s.ipSafetyModal);
+      });
+      return;
+    }
     refreshInterfaces();
-  }, [refreshInterfaces]);
+  }, [refreshInterfaces, demoScenario]);
 
   const selectedDevice = useMemo(
     () => devices.find((d) => formatMac(d.identity.mac) === selectedMac) ?? null,
