@@ -10,5 +10,9 @@ jp/
 target/
 node_modules/
 dist/
-src-tauri/target/
-src-tauri/gen/
+gen/
+*.dmg
+apps/desktop/node_modules/
+apps/desktop/dist/
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
