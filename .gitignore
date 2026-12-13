@@ -1,0 +1,7 @@
+# Existing vendor binary and manuals (excluded from Git)
+ELConfiger_v1.08m.exe
+en/
+jp/
+
+# macOS
+.DS_Store
